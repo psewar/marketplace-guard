@@ -49,7 +49,7 @@ Format: [MADR 4.0](https://adr.github.io/madr/), in English.
 | [0025](0025-an-update-that-brings-a-new-risk-can-be-quarantined.md) | An update that brings a new risk can be quarantined | accepted | 2026-11-06 |
 | [0026](0026-python-is-read-the-way-python-reads-it.md) | Python is read the way Python reads it | accepted | 2026-11-06 |
 | [0027](0027-only-regular-files-are-read-within-a-size-limit.md) | Only regular files are read, within a size limit | superseded by ADR-0037 | 2026-11-06 |
-| [0028](0028-compressed-copies-and-module-scripts-are-scanned.md) | Compressed copies and module scripts are scanned | accepted | 2026-11-06 |
+| [0028](0028-compressed-copies-and-module-scripts-are-scanned.md) | Compressed copies and module scripts are scanned | superseded by ADR-0046 | 2026-11-06 |
 | [0029](0029-archive-members-are-checked-one-at-a-time.md) | Archive members are checked one at a time | accepted | 2026-11-06 |
 | [0030](0030-the-ai-reads-component-text-as-data-and-answers-on-its-first-line.md) | The AI reads component text as data and answers on its first line | accepted | 2026-11-06 |
 | [0031](0031-repository-names-count-only-from-home-assistants-records.md) | Repository names count only from Home Assistant's records | accepted | 2026-11-06 |
@@ -67,3 +67,6 @@ Format: [MADR 4.0](https://adr.github.io/madr/), in English.
 | [0043](0043-a-permission-change-counts-only-with-a-fixed-executable-mode.md) | A permission change counts only with a fixed executable mode | accepted | 2026-11-11 |
 | [0044](0044-the-gate-marks-a-restart-as-required-when-its-copy-is-replaced.md) | The gate marks a restart as required when its copy is replaced | accepted | 2026-11-11 |
 | [0045](0045-the-gate-is-published-as-its-own-repository-for-the-marketplace-catalog.md) | The gate is published as its own repository for the Marketplace catalog | accepted | 2026-11-20 |
+| [0046](0046-brotli-copies-are-decompressed-by-the-brotli-program-and-reviewed.md) | Brotli copies are decompressed by the brotli program and reviewed | accepted | 2026-12-14 |
+| [0047](0047-the-file-watcher-runs-in-a-child-process-that-is-started-again.md) | The file watcher runs in a child process that is started again | accepted | 2026-12-14 |
+| [0048](0048-a-refused-update-is-skipped-in-home-assistant-until-it-may-pass.md) | A refused update is skipped in Home Assistant until it may pass | accepted | 2026-12-14 |

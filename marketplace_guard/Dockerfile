@@ -11,9 +11,11 @@ ENV PYTHONUNBUFFERED=1 \
 #   uv pip compile requirements.in --universal --python-version 3.11 --generate-hashes --no-header -o requirements.txt
 # PyPI has no armv7 wheel of msgpack, and the image has no compiler: MSGPACK_PUREPYTHON builds it as pure Python
 # there. Other platforms install the prebuilt wheels, where the variable changes nothing.
+# brotli decompresses the Brotli copies of scripts that a repository ships, so they are reviewed like the gzip copies:
+# the standard library has no Brotli decoder, and PyPI's has no armv7 wheel (ADR-0046).
 COPY requirements.txt /tmp/requirements.txt
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends python3 python3-venv ca-certificates \
+    && apt-get install -y --no-install-recommends python3 python3-venv ca-certificates brotli \
     && python3 -m venv /opt/venv \
     && MSGPACK_PUREPYTHON=1 /opt/venv/bin/pip install --no-cache-dir --require-hashes -r /tmp/requirements.txt \
     && rm /tmp/requirements.txt \

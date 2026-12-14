@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """Marketplace Guard - static security scan of a Home Assistant custom component, frontend plugin or repository.
 
-Standard library only; bandit & pip-audit are invoked as subprocesses when available and degrade
+Standard library only; bandit, pip-audit and brotli are invoked as subprocesses when available and degrade
 gracefully when missing. Calibrated conservatively: only strong supply-chain / exfiltration signals
 become HIGH, so the quarantine gate (default threshold HIGH) does not lock away harmless integrations.
 """
-import os, re, io, json, gzip, zlib, stat, bisect, codecs, shutil, subprocess, tempfile, time, tokenize
+import os, re, io, json, gzip, zlib, stat, bisect, codecs, shutil, subprocess, tempfile, threading, time, tokenize
 import http.client, urllib.request
 
 SEV_ORDER = {"clean": 0, "info": 1, "low": 2, "medium": 3, "high": 4, "critical": 5}
@@ -531,16 +531,91 @@ def scan_js_file(path, rootlen):
     return ([_too_large(rel, "js")] if longer else []) + scan_js_text(raw.decode("utf-8", "replace"), rel)
 
 
-# ---------------------------------------------------------------- precompressed scripts (ADR-0028)
+# ---------------------------------------------------------------- precompressed scripts (ADR-0046)
 GZ_SUFFIXES = tuple(e + ".gz" for e in JS_EXTS)
 BR_SUFFIXES = tuple(e + ".br" for e in JS_EXTS)
+# The standard library has no Brotli decoder, and PyPI's has no armv7 wheel: the brotli program decompresses (Debian
+# package brotli, installed in the image). It reads the copy from standard input and writes to standard output.
+BROTLI_CMD = ["brotli", "--decompress", "--stdout"]
+BROTLI_TIMEOUT = 60
+# Why a Brotli copy cannot be reviewed, by the status brotli_decompress() reports. Each is high: the browser gets the
+# copy instead of the script. A stream the program rejects is not "unusable" as with gzip: a browser stops reading at
+# the end of a Brotli stream and ignores what follows, the program fails on it, and its exit code cannot tell the two
+# apart.
+BROTLI_UNREVIEWABLE = {
+    "no-decoder": "Brotli copy of a script: the browser gets it instead of the script, and without the brotli program "
+                  "it cannot be reviewed",
+    "not-started": "Brotli copy of a script: the browser gets it instead of the script, and the brotli program could "
+                   "not be started to review it",
+    "timeout": f"Brotli copy of a script that the brotli program did not decompress within {BROTLI_TIMEOUT} s: the "
+               "browser gets it instead of the script",
+    "unreadable": "Brotli copy of a script that does not decompress cleanly: a browser may still run what comes before "
+                  "the fault, so it cannot be reviewed",
+    "too-large": f"Brotli copy of a script larger than {MAX_SCAN_BYTES // (1024 * 1024)} MiB: the browser gets it "
+                 "instead of the script, and it is too large to review",
+}
+
+
+def brotli_decompress(raw, limit=None):
+    """Decompress a Brotli stream with the brotli program, as (status, data). status is "ok", "unreadable" (the program
+    rejected the stream), "no-decoder" (the program is not installed), "not-started" or "timeout". With "ok", data is
+    at most limit + 1 bytes: the output is read only that far and the program is stopped there, so a small copy that
+    unpacks to gigabytes cannot fill the memory. The copy goes in through a temporary file of its bytes, never by its
+    path in the scanned folder. limit defaults to MAX_SCAN_BYTES."""
+    limit = MAX_SCAN_BYTES if limit is None else limit
+    exe = shutil.which(BROTLI_CMD[0])
+    if exe is None:
+        return "no-decoder", b""
+    timed_out = threading.Event()
+    with tempfile.TemporaryFile() as src:
+        src.write(raw)
+        src.seek(0)
+        try:
+            p = subprocess.Popen([exe] + BROTLI_CMD[1:], stdin=src, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                 env=tool_env())
+        except OSError:  # starting a program can fail only when it is tried: permissions, a confined exec, memory
+            return "not-started", b""
+
+        def stop():
+            timed_out.set()
+            p.kill()
+
+        timer = threading.Timer(BROTLI_TIMEOUT, stop)
+        timer.start()
+        try:
+            with p.stdout:
+                data = p.stdout.read(limit + 1)
+            if len(data) > limit:
+                p.kill()  # enough for the scan: the rest is never read
+            code = p.wait()
+        finally:
+            timer.cancel()
+    if timed_out.is_set():
+        return "timeout", b""
+    if len(data) > limit:
+        return "ok", data
+    return ("ok", data) if code == 0 else ("unreadable", b"")
+
+
+def _copy_findings(fp, rel, data):
+    """A decompressed copy (up to MAX_SCAN_BYTES + 1 bytes) against the script next to it: the same bytes are quiet;
+    otherwise the copy is high when there is a script, and its content is scanned as JavaScript."""
+    out = [_too_large(rel, "js")] if len(data) > MAX_SCAN_BYTES else []
+    script = fp[:-3]
+    same = _is_regular(script) and read_bytes(script, MAX_SCAN_BYTES + 1)[0] == data
+    if not same:
+        if _is_regular(script):
+            out.append(F("high", "precompressed-differs", f"Compressed copy differs from {rel[:-3]}: the browser "
+                                                          "gets this content instead of the script", rel))
+        out += scan_js_text(data[:MAX_SCAN_BYTES].decode("utf-8", "replace"), rel)
+    return out
 
 
 def precompressed_findings(root):
     """Compressed copies of scripts. Home Assistant's web server (aiohttp) sends x.js.br or x.js.gz instead of x.js to
-    a browser that accepts it, so the browser runs what the copy holds. A .gz is decompressed (up to MAX_SCAN_BYTES);
-    when it is not the script next to it, that is high and its content is scanned as JavaScript. A .br cannot be read
-    with the standard library and the Marketplace never writes one: high."""
+    a browser that accepts it, so the browser runs what the copy holds. Each copy is decompressed (up to
+    MAX_SCAN_BYTES): when it is not the script next to it, that is high and its content is scanned as JavaScript. A
+    .br is decompressed by the brotli program; one that it cannot decompress is high (ADR-0046)."""
     rootlen, out = len(root), []
     for fp in _iter_files(root, GZ_SUFFIXES):
         rel = fp[rootlen:].lstrip("/\\")
@@ -552,18 +627,15 @@ def precompressed_findings(root):
             out.append(F("info", "precompressed-unreadable", "Compressed copy that does not decompress: a browser "
                                                              "cannot use it either", rel))
             continue
-        if len(data) > MAX_SCAN_BYTES:
-            out.append(_too_large(rel, "js"))
-        script = fp[:-3]
-        same = _is_regular(script) and read_bytes(script, MAX_SCAN_BYTES + 1)[0] == data
-        if not same:
-            if _is_regular(script):
-                out.append(F("high", "precompressed-differs", f"Compressed copy differs from {rel[:-3]}: the browser "
-                                                              "gets this content instead of the script", rel))
-            out += scan_js_text(data[:MAX_SCAN_BYTES].decode("utf-8", "replace"), rel)
+        out += _copy_findings(fp, rel, data)
     for fp in _iter_files(root, BR_SUFFIXES):
-        out.append(F("high", "precompressed-unreviewable", "Brotli copy of a script: the browser gets it instead of "
-                                                           "the script, and it cannot be reviewed", fp[rootlen:].lstrip("/\\")))
+        rel = fp[rootlen:].lstrip("/\\")
+        raw, longer = read_bytes(fp)
+        status, data = ("too-large", b"") if longer else brotli_decompress(raw)
+        if status == "ok":
+            out += _copy_findings(fp, rel, data)
+        else:
+            out.append(F("high", "precompressed-unreviewable", BROTLI_UNREVIEWABLE[status], rel))
     return out
 
 

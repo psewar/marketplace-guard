@@ -90,6 +90,14 @@ version before, for an update), its install dialog says why, and a notification 
 runs. The scan takes a few seconds, and the install dialog waits for it. Integrations and dashboard cards are checked;
 themes and templates are not. The AI second opinion follows after the install, as before.
 
+When an update is refused, Home Assistant would keep offering it, and installing it would be refused again. So
+Marketplace Guard skips that version in the update's entity (as **Skip** in its update dialog does), if the version
+offered is the one that was refused (an integration's `manifest.json` names it), and the notification says so. A newer
+version is offered as usual and checked again. Marketplace Guard gives a skipped version back at its next start once
+it may decide differently: after an update of Marketplace Guard, or with the component on the **Allowlist**. To
+install it anyway after reading the report, clear the skip in its update dialog (Settings → Updates, show skipped
+updates); the gate checks it again.
+
 The gate's options (Settings → Devices & services → Marketplace Guard Gate → Configure) say what happens when
 Marketplace Guard does not answer (default: refuse, so nothing is installed while the app is stopped) and how long to
 wait (120 seconds).
@@ -191,6 +199,7 @@ quarantined, also not for a later update.
 | `notify_problems` | notification targets Home Assistant does not have |
 | `ai_review`, `ai_task_entities`, `ai_review_pending` | state of the AI second opinion (see [Troubleshooting](#troubleshooting)) |
 | `python_version`, `bandit_version`, `pip_audit_version`, `tar_data_filter`, `code_source`, `code_sha256` | what runs |
+| `watcher`, `watcher_starts`, `watcher_failures`, `watcher_last_fault` | the file watcher: `running` or `restarting`, how often it was started, its failures in a row and the last one |
 
 `sensor.marketplace_guard_last_scan` holds the time of the latest scan. A card for a dashboard:
 
@@ -236,7 +245,7 @@ The defaults work without changes. Every option is also described on the **Confi
 | Repository pre-check file | `/homeassistant/marketplace_guard/scan_request.txt` | The file for pre-checks. |
 | Repository pre-check size limit (MB) | `50` | Largest download for a pre-check. |
 | Home Assistant .storage path | `/homeassistant/.storage` | Where the Marketplace's and HACS's records are. |
-| Safety-net rescan (minutes) | `360` | Rescans everything regularly in case a file event was missed; `0` turns it off. |
+| Safety-net rescan (minutes) | `360` | Rescans everything regularly in case a file event was missed; `0` turns it off. The file watcher runs as a process of its own: if it stops, a new one starts and everything is rescanned, whatever this setting. |
 | Status sensor, Status sensor entity id | on, `sensor.marketplace_guard` | The status entity. |
 | AI source limit (KB), AI timeout (seconds) | `16`, `120` | How much code the AI sees, and how long to wait for it. |
 
@@ -254,7 +263,8 @@ The defaults work without changes. Every option is also described on the **Confi
   text, not code (unless a file of the component reads docstrings, `__doc__`: then they are scanned as code), and a
   source encoding that can hide code (such as UTF-7) is rated `high`.
 - **What is loaded**: `.mjs`/`.cjs` scripts and the compressed copies (`.js.gz`, `.js.br`) the web server sends instead
-  of a script are checked: a copy that differs from its script, or one that cannot be reviewed, is rated `high`.
+  of a script are checked: each copy is decompressed and compared with its script. A copy that holds its script is
+  fine; one that differs, or one that cannot be reviewed, is rated `high`.
   Symbolic links leaving a component and special files are rated `high` and never read. Files are scanned up to
   16 MiB. A larger Python file is read whole by Python's tokenizer: if it holds only data (constants such as embedded
   images) it is informational, otherwise it is rated `high`. bandit analyses Python files up to 2 MiB; a larger one is
@@ -415,6 +425,15 @@ nennt die Komponente. Ihr Code läuft nie. Der Scan dauert ein paar Sekunden, de
 Geprüft werden Integrationen und Dashboard-Karten, keine Themes und Vorlagen. Die KI-Zweitmeinung folgt wie bisher nach
 der Installation.
 
+Wird ein Update abgelehnt, böte Home Assistant es weiter an, und seine Installation würde erneut abgelehnt. Darum
+überspringt Marketplace Guard diese Version in der Entität des Updates (wie **Überspringen** in seinem Update-Dialog),
+sofern die angebotene Version die abgelehnte ist (das `manifest.json` einer Integration nennt sie), und die
+Benachrichtigung sagt das. Eine neuere Version wird wie gewohnt angeboten und erneut geprüft. Eine übersprungene
+Version gibt Marketplace Guard bei seinem nächsten Start zurück, sobald es anders entscheiden könnte: nach einem Update
+von Marketplace Guard oder mit der Komponente auf der **Allowlist**. Um sie nach dem Lesen des Berichts trotzdem zu
+installieren, hebe das Überspringen in ihrem Update-Dialog auf (Einstellungen → Updates, übersprungene Updates
+anzeigen); die Gate prüft sie erneut.
+
 Die Optionen der Gate (Einstellungen → Geräte & Dienste → Marketplace Guard Gate → Konfigurieren) legen fest, was
 passiert, wenn Marketplace Guard nicht antwortet (Standard: ablehnen, solange die App gestoppt ist, wird also nichts
 installiert), und wie lange gewartet wird (120 Sekunden).
@@ -520,6 +539,7 @@ trotzdem gescannt und gemeldet, aber nie quarantäniert, auch nicht bei einem sp
 | `notify_problems` | Benachrichtigungs-Ziele, die Home Assistant nicht hat |
 | `ai_review`, `ai_task_entities`, `ai_review_pending` | Stand der KI-Zweitmeinung (siehe [Fehlersuche](#fehlersuche)) |
 | `python_version`, `bandit_version`, `pip_audit_version`, `tar_data_filter`, `code_source`, `code_sha256` | was läuft |
+| `watcher`, `watcher_starts`, `watcher_failures`, `watcher_last_fault` | der Dateiwächter: `running` oder `restarting`, wie oft er gestartet wurde, seine Ausfälle in Folge und der letzte |
 
 `sensor.marketplace_guard_last_scan` enthält die Zeit des letzten Scans. Eine Karte fürs Dashboard:
 
@@ -565,7 +585,7 @@ Die Standardwerte funktionieren ohne Änderung. Jede Option ist auch im Tab **Ko
 | Repo-Vorprüfungs-Datei | `/homeassistant/marketplace_guard/scan_request.txt` | Die Datei für Vorprüfungen. |
 | Repo-Vorprüfung Größenlimit (MB) | `50` | Größter Download für eine Vorprüfung. |
 | Home-Assistant-.storage-Pfad | `/homeassistant/.storage` | Wo die Aufzeichnungen des Marketplace und von HACS liegen. |
-| Sicherheitsnetz-Rescan (Minuten) | `360` | Scannt regelmäßig alles neu, falls ein Dateiereignis verpasst wurde; `0` schaltet das ab. |
+| Sicherheitsnetz-Rescan (Minuten) | `360` | Scannt regelmäßig alles neu, falls ein Dateiereignis verpasst wurde; `0` schaltet das ab. Der Dateiwächter läuft als eigener Prozess: Bleibt er stehen, startet ein neuer, und alles wird neu gescannt, unabhängig von dieser Einstellung. |
 | Status-Sensor, Status-Sensor Entity-ID | an, `sensor.marketplace_guard` | Die Status-Entität. |
 | KI-Quellcode-Limit (KB), KI-Timeout (Sekunden) | `16`, `120` | Wie viel Code die KI sieht und wie lange auf sie gewartet wird. |
 
@@ -585,8 +605,8 @@ Die Standardwerte funktionieren ohne Änderung. Jede Option ist auch im Tab **Ko
   dann werden sie als Code geprüft), und eine Quelltext-Kodierung, die Code verstecken kann (etwa UTF-7), gilt als
   `high`.
 - **Was geladen wird**: `.mjs`/`.cjs`-Skripte und die komprimierten Kopien (`.js.gz`, `.js.br`), die der Webserver
-  statt eines Skripts ausliefert, werden geprüft: eine Kopie, die von ihrem Skript abweicht oder sich nicht prüfen
-  lässt, gilt als `high`. Symbolische Links aus einer Komponente heraus und Spezialdateien gelten als `high` und werden
+  statt eines Skripts ausliefert, werden geprüft: Jede Kopie wird entpackt und mit ihrem Skript verglichen. Eine Kopie,
+  die ihr Skript enthält, ist in Ordnung; eine, die abweicht oder sich nicht prüfen lässt, gilt als `high`. Symbolische Links aus einer Komponente heraus und Spezialdateien gelten als `high` und werden
   nie gelesen. Dateien werden bis 16 MiB gescannt. Eine größere Python-Datei liest Pythons Tokenizer ganz: enthält sie
   nur Daten (Konstanten wie eingebettete Bilder), ist das informativ, sonst gilt sie als `high`. bandit analysiert
   Python-Dateien bis 2 MiB; eine größere wird gemeldet (Code echter Integrationen bleibt weit unter beiden Grenzen).

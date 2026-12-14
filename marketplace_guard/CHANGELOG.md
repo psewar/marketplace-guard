@@ -1,5 +1,31 @@
 # Changelog
 
+## 2.8.0
+- **A refused update is no longer offered again and again:** when the gate refuses an update, Home Assistant kept
+  offering it, and each try was refused again. Marketplace Guard now skips that version in the update's entity, if it
+  is the version that was refused (an integration's `manifest.json` names it), and the notification says so. A newer
+  version is offered as usual. At its next start, Marketplace Guard gives a skipped version back once it may decide
+  differently: after an update of Marketplace Guard, or with the component on the allowlist. To install it anyway,
+  clear the skip in its update dialog; the gate checks it again (ADR-0048).
+
+## 2.7.1
+- **The file watcher starts again when it stops:** watchdog's watcher thread could die while a large component was
+  written (a `KeyError` in the log), and from then on nothing was quarantined on write until the app was restarted;
+  the gate and the periodic rescan went on. The watcher now runs as a process of its own. When it stops, the log says
+  why, a new one starts (at once, then after 30 s, 2 and 10 minutes if it keeps failing) and all components are
+  rescanned for changes it missed. The first and the fifth failure in a row are notified, and the status sensor shows
+  `watcher`, `watcher_starts`, `watcher_failures` and `watcher_last_fault` (ADR-0047).
+- **watchdog 7.1.1:** in a test, unpacking a large published component killed watchdog 7.0.0's watcher thread each
+  time it watched, and 7.1.1's not once in 30 runs.
+
+## 2.7.0
+- **Brotli copies are reviewed:** a `.js.br` next to a script (also `.mjs.br`, `.cjs.br`) is decompressed and compared
+  with the script, as `.js.gz` copies are. Integrations that serve their own frontend often ship a Brotli and a gzip
+  copy of each built file, and every Brotli copy used to be rated `high`, so such a release was refused although each
+  copy held exactly its script. A copy with other content is still `high`, and its content is scanned. A copy that
+  cannot be decompressed stays `high`, and the finding says why. The image now brings Debian's `brotli` program for
+  this (ADR-0046).
+
 ## 2.6.2
 - **Gate:** where the content just written lies is worked out in Home Assistant's executor instead of its event loop.
   Resolving the path reads the disk, so on a slow disk (an SD card, a configuration folder on the network) it could

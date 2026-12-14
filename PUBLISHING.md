@@ -75,7 +75,7 @@ and no coding agent opens this pull request.
 
 ## Notes
 - **Multi-architecture:** `config.yaml`/`build.yaml` build for amd64, aarch64 and armv7, so the
-  add-on works on Intel/AMD boxes and Raspberry Pi.
+  add-on works on Intel/AMD machines and on 64-bit and 32-bit ARM boards.
 - **AppArmor:** `apparmor.txt` is applied automatically by the Supervisor. It allows file and network
   access (needed to scan `/config` and reach PyPI/GitHub) while confining mount/ptrace/raw
   capabilities. If the add-on ever fails to start right after an update, remove `apparmor.txt` and

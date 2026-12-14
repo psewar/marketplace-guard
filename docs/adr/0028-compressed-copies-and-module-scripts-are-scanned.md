@@ -1,10 +1,13 @@
 ---
-status: accepted
+status: superseded by ADR-0046
 date: 2026-11-06
 decision-makers: maintainer
 ---
 
 # Compressed copies and module scripts are scanned
+
+Superseded by [ADR-0046](0046-brotli-copies-are-decompressed-by-the-brotli-program-and-reviewed.md): `.br` copies
+are decompressed by the brotli program and reviewed like `.gz` copies instead of being `high` in every case.
 
 ## Context and Problem Statement
 

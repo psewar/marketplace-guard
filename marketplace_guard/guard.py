@@ -16,7 +16,7 @@ Safety principles:
 - Only new/changed components afterwards are eligible for quarantine (default threshold HIGH).
 - Quarantine = MOVE (never delete) to the quarantine folder -> reversible.
 """
-import os, sys, json, time, shutil, io, re, tarfile, tempfile, threading, urllib.request, urllib.error, urllib.parse, hashlib, datetime
+import os, sys, json, time, shutil, io, re, subprocess, tarfile, tempfile, threading, urllib.request, urllib.error, urllib.parse, hashlib, datetime
 import http.client, http.server, html, importlib.metadata, platform, secrets, socket
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -987,11 +987,17 @@ def introduced_risk(prior, findings, verdict, threshold):
 TRUSTED_NAME_SOURCES = scanner.TRUSTED_NAME_SOURCES
 
 
+def allowlist_names(name, res):
+    """The names that count for the allowlist: the folder name, and the repository when its name is trustworthy
+    (ADR-0031)."""
+    trusted = res.get("full_name_source") in TRUSTED_NAME_SOURCES and res.get("full_name")
+    return [name, res["full_name"]] if trusted else [name]
+
+
 def is_allowlisted(name, res, opts):
     """By folder name, or by repository when the repository name is trustworthy (ADR-0031)."""
     allowlist = opts.get("allowlist") or []
-    return name in allowlist or (res.get("full_name_source") in TRUSTED_NAME_SOURCES
-                                 and res.get("full_name") in allowlist)
+    return any(n in allowlist for n in allowlist_names(name, res))
 
 
 def _decide(name, res, opts, is_new, prior):
@@ -1518,6 +1524,7 @@ class Worker:
         self.last_rescan = self.last_status = self.last_gate_check = now
         self.rescan_secs = int(opts.get("rescan_interval_minutes", 360)) * 60
         self.status_secs = max(60, int(opts.get("status_heartbeat_minutes", 15)) * 60)
+        self.rescan_now = False  # set when the file watcher was started again: changes may have gone unseen
 
     # -- called from the watcher thread
     def mark(self, comp):
@@ -1566,6 +1573,26 @@ class Worker:
         return "queued", item["name"]
 
     # -- called from the main thread only
+    def watcher_event(self, fact):
+        """What WatcherProcess.check() reported (ADR-0047): logged, kept as facts for the status sensor, the first and
+        the WATCHER_NOTIFY_FAILURES-th failure in a row notified, and after a new start everything is rescanned."""
+        if fact["event"] == "ended":
+            fault = fact["fault"] or "no fault reported"
+            then = "a new one starts now" if fact["delay"] == 0 else f"a new one starts in {fact['delay']} s"
+            log(f"file watcher ended (exit code {fact['code']}): {fault}; {then}")
+            _RUNTIME.update(watcher="restarting", watcher_failures=fact["failures"], watcher_last_fault=fault)
+            if fact["failures"] in WATCHER_NOTIFY_FAILURES:
+                again = "" if fact["failures"] == 1 else f", for the {fact['failures']}th time in a row"
+                notify(self.opts["notify_services"], "Marketplace Guard - file watcher restarted",
+                       f"The file watcher stopped{again}: {md_code(fault)}. Until it runs again, changed components are "
+                       "not quarantined when they are written; the gate and the periodic rescan go on. Once it runs, "
+                       "all components are rescanned for changes it missed.", tag="watcher")
+        elif fact["event"] == "started":
+            _RUNTIME.update(watcher="running", watcher_starts=fact["starts"])
+            if fact["starts"] > 1:
+                log("file watcher started again; all components are rescanned for changes it may have missed")
+                self.rescan_now = True
+
     def process_ready(self):
         """Handle the components whose writes have settled (debounce_seconds without a change)."""
         if self.first_run and not self.started:
@@ -1614,6 +1641,11 @@ class Worker:
         if gate != "off":
             log(f"marketplace gate: {gate}")
         refresh_environment(self.opts)
+        offered = offer_skipped_again(self.opts, self.state) if core_ready else []  # ADR-0048; else at the next start
+        for eid, outcome in offered:
+            log(f"skipped update {eid}: {outcome}")
+        if any(outcome in ("offered again", "forgotten") for _, outcome in offered):
+            save_state(self.state)
         self.state["_last_scan"] = {"last_action": "startup", "last_scan_time": now_iso()}
         if self.opts["scan_on_start"]:
             log(f"startup scan ({'baseline/first run' if self.first_run else 'incremental'}) ...")
@@ -1676,8 +1708,14 @@ class Worker:
                        f"{md_code(os.path.basename(key))}: {md_code(detail)}", tag="restore")
         self.publish()
         now = self.clock()
-        # periodic safety-net rescan (catches inotify events the watcher may have missed)
-        if self.rescan_secs > 0 and now - self.last_rescan >= self.rescan_secs:
+        # periodic safety-net rescan (catches inotify events the watcher may have missed), and one after the watcher
+        # was started again (ADR-0047)
+        if self.started and self.rescan_now:
+            self.rescan_now, self.last_rescan = False, now
+            log("rescan after the file watcher was started again")
+            self.scan_all(baseline=False)
+            update_status(self.opts, self.state)
+        elif self.rescan_secs > 0 and now - self.last_rescan >= self.rescan_secs:
             self.last_rescan = now
             log("periodic safety-net rescan")
             self.scan_all(baseline=False)
@@ -1942,14 +1980,136 @@ def answer_gate(path, rid, opts, state):
         return "allow"
     what = "update" if not is_new else "install"
     log(f"gate: {name} ({repository or 'no repository'}) -> {res['verdict']}, {what} REFUSED before loading")
+    skip = skip_refused_update(repository, written_version(key), allowlist_names(name, res), state) \
+        if what == "update" and repository else ("not-an-update", "")
+    log(f"gate: {name}: {skip[0]} {skip[1]}".rstrip())
     notify(opts["notify_services"], f"⚠️ Marketplace Guard: {name} refused before it could load ({res['verdict'].upper()})",
            short(res, opts) + f"\nThe Marketplace {what} of {md_code(repository or name)} was refused: the Marketplace "
-           "put back what was there, and its code never ran.", tag=name)
+           "put back what was there, and its code never ran." + SKIP_NOTES.get(skip[0], ""), tag=name)
     state["_last_scan"] = {"last_component": name, "last_verdict": res["verdict"], "last_action": "refused (gate)",
                            "last_scan_time": now_iso()}
     save_state(state)
     update_status(opts, state)
     return "refuse"
+
+
+# ---------------------------------------------------------------- refused updates are skipped (ADR-0048)
+# The Marketplace keeps one update entity per installed repository; its release_url names the repository
+# (homeassistant/components/marketplace/update.py, tag 2026.12.2): https://github.com/<owner>/<repo>/releases/tag/<v>,
+# or https://github.com/<owner>/<repo> for an install from a commit.
+SKIPS = "_skipped_updates"  # state key: {entity_id: {"repository", "names", "version", "code", "time"}}
+VERSION_MAX = 100
+SKIP_NOTES = {
+    "skipped": "\nHome Assistant skips this version now, so it no longer offers it. Read the report first. Marketplace "
+               "Guard offers it again by itself once Marketplace Guard is updated or the component is on the "
+               "allowlist; to install it anyway, clear the skip in its update dialog: the gate checks it again.",
+}
+
+
+def _version_key(v):
+    """A version as the Marketplace's tag and a manifest may spell it: without a leading v, case ignored (pure)."""
+    v = str(v or "").strip().lower()
+    return v[1:] if v.startswith("v") else v
+
+
+def written_version(folder):
+    """The version in the manifest.json of content just written (an integration), or "" when there is none to read.
+    The manifest is hostile input: read as a bounded regular file, only a string is taken."""
+    raw, longer = scanner.read_bytes(os.path.join(folder, "manifest.json"), 64 * 1024)
+    if not raw or longer:
+        return ""
+    try:  # the component's own file: parsing is the check
+        manifest = json.loads(raw.decode("utf-8", errors="replace"))
+    except ValueError:
+        return ""
+    version = manifest.get("version") if isinstance(manifest, dict) else None
+    return version[:VERSION_MAX] if isinstance(version, str) else ""
+
+
+def update_entities_naming(states, repository):
+    """The update entities whose release_url names repository (owner/repo), among the states /api/states returns, as
+    [(entity_id, attributes)] (pure). The Marketplace's entity is one of them; a device's firmware update may name a
+    repository too, so more than one is ambiguous."""
+    base = f"https://github.com/{repository}".lower()
+    found = []
+    for s in states if isinstance(states, list) else []:
+        eid, attrs = (s.get("entity_id"), s.get("attributes")) if isinstance(s, dict) else (None, None)
+        if not (isinstance(eid, str) and eid.startswith("update.") and isinstance(attrs, dict)):
+            continue
+        url = str(attrs.get("release_url") or "").lower()
+        if url == base or url.startswith(base + "/releases/tag/"):
+            found.append((eid, attrs))
+    return found
+
+
+def _ha_states():
+    """Home Assistant's states, or None when it cannot be asked."""
+    try:
+        return _ha_get("states")
+    except (urllib.error.URLError, OSError, ValueError):  # network boundary or a damaged answer: a real fault
+        return None
+
+
+def skip_refused_update(repository, refused_version, names, state):
+    """After the gate refused an update of repository: skip the version Home Assistant offers for it, so it stops asking
+    for an update that would be refused again - but only when it is the version that was refused (ADR-0048). names are
+    those that count for the allowlist (allowlist_names), kept to give the version back once one is allowlisted.
+    Returns the outcome as a fact: ("skipped", entity) | ("no-entity", reason) | ("ambiguous", entities) |
+    ("other-version", detail) | ("failed", reason)."""
+    states = _ha_states()
+    if states is None:
+        return "failed", "Home Assistant's states could not be read"
+    found = update_entities_naming(states, repository)
+    if not found:
+        return "no-entity", f"no update entity names {repository}"
+    if len(found) > 1:
+        return "ambiguous", f"{', '.join(eid for eid, _ in found)} name {repository}"
+    eid, attrs = found[0]
+    offered = str(attrs.get("latest_version") or "")[:VERSION_MAX]
+    if not refused_version or _version_key(offered) != _version_key(refused_version):
+        return "other-version", f"{eid} offers {offered or '?'}, the refused content is {refused_version or '?'}"
+    try:
+        _ha_post("services/update/skip", {"entity_id": eid}, timeout=15)
+    except (urllib.error.URLError, OSError) as e:  # network boundary: a real fault
+        return "failed", f"skipping {offered} of {eid} failed: {e}"
+    state.setdefault(SKIPS, {})[eid] = {"repository": repository, "names": list(names), "version": offered,
+                                        "code": _RUNTIME.get("code_sha256", ""), "time": now_iso()}
+    return "skipped", f"{eid} {offered}"
+
+
+def offer_skipped_again(opts, state):
+    """At the start: give back to Home Assistant the versions Marketplace Guard skipped that it might now allow -
+    Marketplace Guard's code changed since, or the component is on the allowlist - and forget those whose skip is gone
+    or replaced (cleared by hand, or a newer version offered). Returns [(entity_id, outcome)] for the log, outcome
+    "offered again" | "forgotten" | "kept" | "failed: ..."."""
+    skips = state.get(SKIPS)
+    if not isinstance(skips, dict) or not skips:
+        return []
+    states = _ha_states()
+    if states is None:
+        return [(eid, "failed: Home Assistant's states could not be read") for eid in skips]
+    by_id = {s.get("entity_id"): s for s in states if isinstance(s, dict)}
+    allowlist = opts.get("allowlist") or []
+    out = []
+    for eid, rec in list(skips.items()):
+        current = by_id.get(eid)
+        attrs = current.get("attributes") if isinstance(current, dict) else None
+        if not isinstance(rec, dict) or not isinstance(attrs, dict) or attrs.get("skipped_version") != rec.get("version"):
+            del skips[eid]
+            out.append((eid, "forgotten"))
+            continue
+        names = rec.get("names") if isinstance(rec.get("names"), list) else []
+        if rec.get("code") == _RUNTIME.get("code_sha256", "") and not any(n in allowlist for n in names):
+            out.append((eid, "kept"))
+            continue
+        try:
+            _ha_post("services/update/clear_skipped", {"entity_id": eid}, timeout=15)
+        except (urllib.error.URLError, OSError) as e:  # network boundary: a real fault; tried again at the next start
+            out.append((eid, f"failed: {e}"))
+            continue
+        del skips[eid]
+        out.append((eid, "offered again"))
+    return out
 
 
 # ---------------------------------------------------------------- web page (ingress, ADR-0041)
@@ -2225,10 +2385,176 @@ def start_web(worker, opts, host="0.0.0.0", port=INGRESS_PORT, peers=None):
     return server
 
 
-def run_daemon(opts):
-    from watchdog.observers import Observer
-    from watchdog.events import FileSystemEventHandler
+# ---------------------------------------------------------------- file watcher in a child process (ADR-0047)
+# watchdog's inotify thread is one per process, and it can die of an exception on fast folder writes (seen with
+# watchdog 7.0.0: KeyError in _recursive_simulate while a component with many folders was written). Then nothing is
+# watched any more, and the same process cannot get a new one: watchdog hands out the dead thread again. So the watcher
+# runs in a child process that ends when one of its threads dies, and the daemon starts a new one.
+WATCHER_RESTART_DELAYS = (0, 30, 120, 600)  # seconds before a new watcher, by consecutive failures
+WATCHER_STABLE_SECONDS = 300  # a watcher that ran this long resets the count: the next failure restarts at once
+WATCHER_NOTIFY_FAILURES = (1, 5)  # consecutive failures that are notified; the others are logged
+WATCHER_FAULT = 3  # exit code of a watcher whose thread died
 
+
+def component_message(path, root, quarantine_dir):
+    """What the watcher reports for a changed path below a watched root: {"comp": component folder}, or None for a path
+    in the quarantine folder or outside the root (pure)."""
+    if quarantine_dir and quarantine_dir in path:
+        return None
+    comp = top_level(path, root)
+    return {"comp": comp} if comp else None
+
+
+def thread_fault_text(args):
+    """A thread's death (threading.excepthook's argument) as one line for the log and the status sensor (pure)."""
+    name = args.thread.name if args.thread is not None else "a thread"
+    return f"{args.exc_type.__name__} in {name}: {str(args.exc_value)[:200]}"
+
+
+def run_watcher(spec, observer_factory=None, handler_base=None, out=None, parent_alive=None):
+    """The file watcher, run as `guard.py watch <spec as JSON>` in a child process (ADR-0047). spec has "roots",
+    "request_file" and "quarantine_dir". It reports on standard output, one JSON object per line: {"watching": root}
+    once a root is watched, {"comp": folder} and {"request": true} for changes, {"fault": text} when one of its threads
+    died; then it returns WATCHER_FAULT. Returns 0 when the daemon that started it is gone. Writes nothing else to
+    standard output; tracebacks go to standard error, the add-on's log."""
+    if observer_factory is None:
+        from watchdog.observers import Observer as observer_factory
+        from watchdog.events import FileSystemEventHandler as handler_base
+    out = out or sys.stdout
+    if parent_alive is None:
+        parent = os.getppid()
+        parent_alive = lambda: os.getppid() == parent  # noqa: E731 - adopted by init when the daemon ends
+    quarantine_dir, request_file = spec["quarantine_dir"], spec["request_file"]
+    lock, fault = threading.Lock(), threading.Event()
+
+    def emit(obj):
+        with lock:
+            out.write(json.dumps(obj) + "\n")
+            out.flush()
+
+    def on_thread_fault(args):
+        threading.__excepthook__(args)  # the traceback still reaches the log
+        fault.set()
+        emit({"fault": thread_fault_text(args)})
+
+    threading.excepthook = on_thread_fault
+
+    class CompHandler(handler_base):
+        def __init__(self, root):
+            super().__init__()
+            self.root = root
+
+        def on_any_event(self, e):
+            msg = component_message(getattr(e, "dest_path", None) or e.src_path, self.root, quarantine_dir)
+            if msg:
+                emit(msg)
+
+    class ReqHandler(handler_base):
+        def on_any_event(self, e):
+            p = getattr(e, "dest_path", None) or e.src_path
+            if os.path.abspath(p) == os.path.abspath(request_file):
+                emit({"request": True})
+
+    obs = observer_factory()
+    for root in spec["roots"]:
+        obs.schedule(CompHandler(root), root, recursive=True)
+    obs.schedule(ReqHandler(), os.path.dirname(request_file), recursive=False)
+    obs.start()
+    for root in spec["roots"]:
+        emit({"watching": root})
+    while not fault.wait(1):
+        if not parent_alive():
+            return 0
+    return WATCHER_FAULT
+
+
+def watcher_command(opts, roots):
+    """The command line of the watcher child process: this Python and this file, so an override runs its own."""
+    spec = {"roots": roots, "request_file": opts["request_file"], "quarantine_dir": opts["quarantine_dir"]}
+    return [sys.executable, os.path.abspath(__file__), "watch", json.dumps(spec)]
+
+
+class WatcherProcess:
+    """Runs the file watcher as a child process and passes what it reports to the worker (ADR-0047). check(), called
+    from the daemon's main loop, starts it, notices when it ended and starts a new one, sooner or later by how often it
+    failed in a row. Its result says what happened, as facts for the worker."""
+
+    def __init__(self, cmd, worker, roots, clock=time.time):
+        self.cmd, self.worker, self.roots, self.clock = cmd, worker, set(roots), clock
+        self.proc, self.reader, self.fault = None, None, ""
+        self.starts, self.failures, self.started_at, self.next_start = 0, 0, 0.0, 0.0
+
+    def handle(self, msg):
+        """One reported object. A component must lie directly in a watched root; anything else is ignored."""
+        if not isinstance(msg, dict):
+            return
+        comp = msg.get("comp")
+        if isinstance(comp, str) and os.path.dirname(comp) in self.roots:
+            self.worker.mark(comp)
+        elif msg.get("request") is True:
+            self.worker.mark_request()
+        elif isinstance(msg.get("watching"), str):
+            log(f"watching: {msg['watching']}")
+        elif isinstance(msg.get("fault"), str):
+            self.fault = msg["fault"][:300]
+
+    def _read(self, stream):
+        for line in stream:
+            try:
+                msg = json.loads(line)
+            except ValueError:  # a line cut off by a watcher that died while writing it
+                continue
+            self.handle(msg)
+
+    def check(self):
+        """Start the watcher if it is due, and report what happened as a list of facts: {"event": "started", "starts":
+        n} (n counts every start, the first included) and {"event": "ended", "code": exit code, "fault": text,
+        "failures": failures in a row, "delay": seconds until the next start}."""
+        facts, now = [], self.clock()
+        if self.proc is not None and self.proc.poll() is not None:
+            proc, self.proc = self.proc, None
+            code = proc.returncode
+            self.reader.join(timeout=5)  # its last line may carry the fault
+            proc.stdout.close()
+            if now - self.started_at >= WATCHER_STABLE_SECONDS:
+                self.failures = 0
+            self.failures += 1
+            delay = WATCHER_RESTART_DELAYS[min(self.failures, len(WATCHER_RESTART_DELAYS)) - 1]
+            self.next_start = now + delay
+            facts.append({"event": "ended", "code": code, "fault": self.fault, "failures": self.failures,
+                          "delay": delay})
+        if self.proc is None and now >= self.next_start:
+            self.fault, self.started_at = "", now
+            try:
+                self.proc = subprocess.Popen(self.cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True,
+                                             encoding="ascii", errors="replace")
+            except OSError as e:  # starting a program can fail only when it is tried: memory, process limits
+                self.failures += 1
+                delay = WATCHER_RESTART_DELAYS[min(self.failures, len(WATCHER_RESTART_DELAYS)) - 1]
+                self.next_start = now + delay
+                facts.append({"event": "ended", "code": None, "fault": f"could not be started: {type(e).__name__}",
+                              "failures": self.failures, "delay": delay})
+                return facts
+            self.reader = threading.Thread(target=self._read, args=(self.proc.stdout,), name="watcher-reader",
+                                           daemon=True)
+            self.reader.start()
+            self.starts += 1
+            facts.append({"event": "started", "starts": self.starts})
+        return facts
+
+    def stop(self):
+        """End the watcher (when the daemon ends)."""
+        if self.proc is None:
+            return
+        if self.proc.poll() is None:
+            self.proc.terminate()
+            self.proc.wait(timeout=10)
+        self.reader.join(timeout=5)
+        self.proc.stdout.close()
+        self.proc = None
+
+
+def run_daemon(opts):
     state, found = load_state()
     if found == "restored":
         log("state file damaged - using the copy from the save before")
@@ -2246,34 +2572,11 @@ def run_daemon(opts):
             log(f"created {path} (template with instructions)")
 
     watch_roots = [p for p in opts["watch_paths"] if os.path.isdir(p)]
-    req_dir = os.path.dirname(opts["request_file"])
     worker = Worker(opts, state, watch_roots, state_found=found, notices=startup_notices(opts))
-
-    class CompHandler(FileSystemEventHandler):
-        def __init__(self, root):
-            self.root = root
-
-        def on_any_event(self, e):
-            p = getattr(e, "dest_path", None) or e.src_path
-            if opts["quarantine_dir"] in p:
-                return
-            comp = top_level(p, self.root)
-            if comp:
-                worker.mark(comp)
-
-    class ReqHandler(FileSystemEventHandler):
-        def on_any_event(self, e):
-            p = getattr(e, "dest_path", None) or e.src_path
-            if os.path.abspath(p) == os.path.abspath(opts["request_file"]):
-                worker.mark_request()
-
-    obs = Observer()
-    for r in watch_roots:
-        obs.schedule(CompHandler(r), r, recursive=True)
-        log(f"watching: {r}")
-    obs.schedule(ReqHandler(), req_dir, recursive=False)
+    watcher = WatcherProcess(watcher_command(opts, watch_roots), worker, watch_roots)
+    for fact in watcher.check():  # the watcher logs each root once it watches it
+        worker.watcher_event(fact)
     log(f"repository pre-check request file: {opts['request_file']}")
-    obs.start()
     slug = app_slug()
     threading.Thread(target=read_stdin, args=(worker,), name="stdin", daemon=True).start()
     start_web(worker, opts)
@@ -2283,17 +2586,20 @@ def run_daemon(opts):
     try:
         while True:
             time.sleep(3)
+            for fact in watcher.check():
+                worker.watcher_event(fact)
             worker.tick()
     except KeyboardInterrupt:
         pass
     finally:
-        obs.stop()
-        obs.join()
+        watcher.stop()
 
 
 def main():
-    opts = load_options()
     cmd = sys.argv[1] if len(sys.argv) > 1 else "daemon"
+    if cmd == "watch" and len(sys.argv) > 2:  # the file watcher's child process: its output is the protocol
+        sys.exit(run_watcher(json.loads(sys.argv[2])))
+    opts = load_options()
     if cmd == "daemon":
         log("Marketplace Guard daemon starting")
         log(f"options: quarantine_threshold={opts['quarantine_threshold']} notify_threshold={opts['notify_threshold']} "
